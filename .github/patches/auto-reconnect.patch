@@ -1,0 +1,124 @@
+diff --git a/src/index.ts b/src/index.ts
+index 102a58c..60e2dc1 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -25,6 +25,54 @@ let _reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+ let _activeZaloApi: Awaited<ReturnType<typeof getZaloApi>> | null = null;
+ let _bridgeReadyAnnounced = false;
+ 
++// ── Zalo auto-reconnect — retry until it succeeds ────────────────────────────
++// A single failed reconnect used to leave the Zalo listener dead forever
++// (TG→Zalo kept working, Zalo→TG silently stopped). The loop below retries
++// with exponential backoff until login succeeds; the failure warning goes to
++// Telegram only once per disconnect episode so a long outage does not spam
++// the group.
++const RECONNECT_BACKOFF_MS = [5_000, 10_000, 20_000, 40_000, 60_000];
++let _reconnectAttempt = 0;
++let _reconnectFailureNotified = false;
++
++const scheduleReconnect = (): void => {
++  if (_reconnectTimer || _reconnectInProgress) return;
++  const delayMs = RECONNECT_BACKOFF_MS[Math.min(_reconnectAttempt, RECONNECT_BACKOFF_MS.length - 1)] ?? 60_000;
++  _reconnectTimer = setTimeout(() => {
++    _reconnectTimer = null;
++    void (async () => {
++      if (_reconnectInProgress) return;
++      _reconnectInProgress = true;
++      try {
++        resetZaloApi();
++        const newApi = await getZaloApi();
++        _setZaloApi?.(newApi);
++        await startZalo(newApi, true);
++        _reconnectAttempt = 0;
++        _reconnectFailureNotified = false;
++        _reconnectInProgress = false;
++        tgBot.telegram.sendMessage(config.telegram.groupId, '✅ Zalo đã kết nối lại và đang đồng bộ lại tin gần đây.').catch(() => undefined);
++        terminal.status('zalo', 'reconnected and syncing', 'success');
++      } catch (err) {
++        _reconnectAttempt += 1;
++        _reconnectInProgress = false;
++        const nextDelayMs = RECONNECT_BACKOFF_MS[Math.min(_reconnectAttempt, RECONNECT_BACKOFF_MS.length - 1)] ?? 60_000;
++        console.error(`[Boot] Zalo reconnect failed (attempt ${_reconnectAttempt}), retrying in ${nextDelayMs / 1000}s:`, err);
++        terminal.status('zalo', `reconnect failed (attempt ${_reconnectAttempt}), retrying in ${nextDelayMs / 1000}s`, 'warn');
++        if (!_reconnectFailureNotified) {
++          _reconnectFailureNotified = true;
++          tgBot.telegram.sendMessage(
++            config.telegram.groupId,
++            '⚠️ Kết nối lại Zalo thất bại. Đang thử lại… Nếu vẫn không được, hãy dùng <b>/login</b> để đăng nhập lại.',
++            { parse_mode: 'HTML' },
++          ).catch(() => undefined);
++        }
++        scheduleReconnect();
++      }
++    })();
++  }, delayMs);
++};
++
+ // ── Boot Zalo (also used when /login swaps in a fresh API) ───────────────────
+ 
+ async function pruneLeftGroupTopics(api: Awaited<ReturnType<typeof getZaloApi>>): Promise<void> {
+@@ -51,6 +99,13 @@ async function startZalo(
+   isReconnect = false,
+ ): Promise<void> {
+   _activeZaloApi = api;
++
++  // A manual /login (or a successful reconnect) supersedes any pending retry
++  // loop for the old API — otherwise the timer would start a second listener.
++  if (_reconnectTimer) {
++    clearTimeout(_reconnectTimer);
++    _reconnectTimer = null;
++  }
+   if (!isReconnect) void pruneLeftGroupTopics(api);
+   await setupZaloHandler(api);
+   if (isReconnect) {
+@@ -75,34 +130,6 @@ async function startZalo(
+     terminal.section('LIVE ACTIVITY');
+   }
+ 
+-  const scheduleReconnect = (delayMs: number): void => {
+-    if (_reconnectTimer || _reconnectInProgress) return;
+-    _reconnectTimer = setTimeout(() => {
+-      _reconnectTimer = null;
+-      void (async () => {
+-        if (_reconnectInProgress) return;
+-        _reconnectInProgress = true;
+-        try {
+-          resetZaloApi();
+-          const newApi = await getZaloApi();
+-          _setZaloApi?.(newApi);
+-          await startZalo(newApi, true);
+-          tgBot.telegram.sendMessage(config.telegram.groupId, '✅ Zalo đã kết nối lại và đang đồng bộ lại tin gần đây.').catch(() => undefined);
+-          terminal.status('zalo', 'reconnected and syncing', 'success');
+-        } catch (err) {
+-          console.error('[Boot] Zalo reconnect failed:', err);
+-          tgBot.telegram.sendMessage(
+-            config.telegram.groupId,
+-            '⚠️ Kết nối lại Zalo thất bại. Hãy dùng <b>/login</b> để đăng nhập lại.',
+-            { parse_mode: 'HTML' },
+-          ).catch(() => undefined);
+-        } finally {
+-          _reconnectInProgress = false;
+-        }
+-      })();
+-    }, delayMs);
+-  };
+-
+   // Auto-reconnect only on closings that are safe to recover automatically.
+   api.listener.once('disconnected', (code: CloseReason, reason: string) => {
+     if (code === CloseReason.ManualClosure) return;
+@@ -124,12 +151,14 @@ async function startZalo(
+       ).catch(() => undefined);
+       return;
+     }
++    _reconnectAttempt = 0;
++    _reconnectFailureNotified = false;
+     console.warn(`[Boot] Zalo disconnected (code=${code}, reason=${reason}), reconnecting in 5 s…`);
+     tgBot.telegram.sendMessage(
+       config.telegram.groupId,
+       '⚠️ Zalo bị ngắt kết nối, đang thử kết nối lại…',
+     ).catch(() => undefined);
+-    scheduleReconnect(5_000);
++    scheduleReconnect();
+   });
+ }
+ 
